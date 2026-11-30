@@ -73,3 +73,10 @@ endpoint reports that the request or model context is too large, AbiWord
 retries with shorter text, removing the oldest context first. Choose
 Insert to accept the suggestion, or Cancel to dismiss it. Requests only
 start from the shortcut.
+
+For automatic suggestions, set ABIWORD_OPENAI_IDLE_SECONDS to a positive
+whole number of seconds before launching AbiWord. For example, set it to
+3 to request a suggestion after three seconds without typing. Omit it or
+set it to 0 to use the manual shortcut only. A suggestion appears beside
+the cursor without blocking editing. Click Insert to accept it. Typing
+again cancels the pending timer or request and dismisses the suggestion.
