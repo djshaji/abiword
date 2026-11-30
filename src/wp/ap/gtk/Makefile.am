@@ -22,6 +22,8 @@ libgtk_la_SOURCES = \
 	ap_DocView.cpp \
 	ap_DocView.h \
 	ap_UnixApp.cpp \
+	ap_UnixAICompletion.cpp \
+	ap_UnixAICompletion.h \
 	ap_UnixApp.h \
 	ap_UnixAppImpl.cpp \
 	ap_UnixAppImpl.h \

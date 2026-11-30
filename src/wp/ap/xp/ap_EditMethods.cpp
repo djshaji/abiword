@@ -41,6 +41,10 @@
 #include "ap_Features.h"
 #include "ap_EditMethods.h"
 
+#ifdef ENABLE_AI_COMPLETION
+#include "ap_UnixAICompletion.h"
+#endif
+
 #include "ut_locale.h"
 #include "ut_debugmsg.h"
 #include "ut_string.h"
@@ -354,6 +358,9 @@ public:
 	static EV_EditMethod_Fn insertTabCTL;
 	static EV_EditMethod_Fn insertTabShift;
 
+#ifdef ENABLE_AI_COMPLETION
+	static EV_EditMethod_Fn completeWordWithAI;
+#endif
 	static EV_EditMethod_Fn insertSpace;
 	static EV_EditMethod_Fn insertNBSpace;
 	static EV_EditMethod_Fn insertNBZWSpace;
@@ -832,6 +839,9 @@ static EV_EditMethod s_arrayEditMethods[] =
 	EV_EditMethod(NF(closeWindowX), 0, ""),
 	EV_EditMethod(NF(colorBackTB), _D_, ""),
 	EV_EditMethod(NF(colorForeTB), _D_, ""),
+#ifdef ENABLE_AI_COMPLETION
+	EV_EditMethod(NF(completeWordWithAI), 0, ""),
+#endif
 	EV_EditMethod(NF(contextEmbedLayout), 		0,	""),
 	EV_EditMethod(NF(contextFrame), 		0,	""),
 	EV_EditMethod(NF(contextHyperlink), 		0,	""),
@@ -6743,6 +6753,13 @@ Defun1(insertPageBreak)
 	pView->cmdCharInsert(&c,1);
 	return true;
 }
+
+#ifdef ENABLE_AI_COMPLETION
+Defun1(completeWordWithAI)
+{
+	return ap_UnixCompleteWord(static_cast<FV_View *>(pAV_View));
+}
+#endif
 
 Defun1(insertSpace)
 {
