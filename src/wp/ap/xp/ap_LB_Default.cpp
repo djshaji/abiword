@@ -334,8 +334,14 @@ ap_bs_NVK NVKTable[] =
 //  					  _A,					_A_S,				_A_C,			_A_C_S				}},
 	{EV_NVK_BACKSPACE,	{ "delLeft", 			"delLeft",			"delBOW",		"",
 						  "",					"",					"",				""					}},
-	{EV_NVK_SPACE,		{ "insertSpace",		"insertSpace",		"togglePlain",	"insertNBSpace",
-						  "insertNBZWSpace",	"insertZWJoiner",					"",				""					}},
+	{EV_NVK_SPACE,		{ "insertSpace",	"insertSpace",	"togglePlain",	"insertNBSpace",
+						  "insertNBZWSpace",	"insertZWJoiner",
+#ifdef ENABLE_AI_COMPLETION
+						  "completeWordWithAI",
+#else
+						  "",
+#endif
+						  "" }},
 	{EV_NVK_TAB,		{ "insertTab",			"insertTabShift",					"insertTabCTL", "cycleWindows",	"cycleWindowsBck",
 						  			"",					"",				""					}},
 	{EV_NVK_RETURN,		{ "insertParagraphBreak", "insertLineBreak", "insertPageBreak", "insertColumnBreak",

@@ -692,6 +692,17 @@ else
 	deps_pkgs="$deps_pkgs $gtk_pkgs x11"
 fi
 
+AC_ARG_ENABLE([ai-completion],
+  [AS_HELP_STRING([--enable-ai-completion], [enable OpenAI word completion in the GTK editor])],
+  [], [enable_ai_completion=no])
+AS_IF([test "x$enable_ai_completion" = xyes], [
+  AS_IF([test "x$TOOLKIT" != xgtk], [
+    AC_MSG_ERROR([AI word completion requires the GTK toolkit])
+  ])
+  deps_pkgs="$deps_pkgs gio-2.0 >= 2.36 libcurl >= 7.32.0 json-glib-1.0 >= 1.0"
+  AC_DEFINE([ENABLE_AI_COMPLETION], [1], [Enable OpenAI word completion])
+])
+
 PKG_CHECK_MODULES(DEPS,[$deps_pkgs])
 
 if test "$TOOLKIT" = "gtk"; then
