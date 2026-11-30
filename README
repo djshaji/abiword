@@ -61,8 +61,15 @@ GIO, libcurl, and JSON-GLib in addition to the ordinary GTK build dependencies.
 
 Launch AbiWord with OPENAI_API_KEY in its environment. ABIWORD_OPENAI_MODEL
 optionally selects a Chat Completions model (default: gpt-4.1-mini).
+Set ABIWORD_OPENAI_ENDPOINT to the full Chat Completions URL to use a
+different OpenAI-compatible server. The default is
+https://api.openai.com/v1/chat/completions. The endpoint receives the API key
+as a bearer token. Use HTTPS when sending real credentials.
 
 In the default keybinding scheme, press Ctrl+Alt+Space after typing the
-start of a word or after a space. AbiWord sends up to 1,000 characters before
-the cursor from the current paragraph to OpenAI. Choose Insert to accept
-the suggestion, or Cancel to dismiss it. Requests only start from the shortcut.
+start of a word or after a space. AbiWord sends editable text before the
+cursor, including earlier paragraphs, to the configured endpoint. If the
+endpoint reports that the request or model context is too large, AbiWord
+retries with shorter text, removing the oldest context first. Choose
+Insert to accept the suggestion, or Cancel to dismiss it. Requests only
+start from the shortcut.

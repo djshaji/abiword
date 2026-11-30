@@ -8,8 +8,11 @@
 #include "ap_UnixAICompletion.h"
 
 #include <algorithm>
+#include <cstring>
+#include <utility>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -25,7 +28,7 @@
 
 namespace
 {
-constexpr UT_uint32 contextLimit = 1000;
+constexpr char defaultEndpoint[] = "https://api.openai.com/v1/chat/completions";
 constexpr size_t responseLimit = 64 * 1024;
 
 struct Context
@@ -39,6 +42,7 @@ struct Request
 	Context context;
 	std::string key;
 	std::string model;
+	std::string endpoint;
 	std::string word;
 	std::string insertion;
 	std::string error;
@@ -58,7 +62,7 @@ Context readContext(FV_View &view)
 
 	const auto point = view.getPoint();
 	auto *block = view.getBlockAtPosition(point);
-	if (!block || point <= block->getPosition())
+	if (!block || point < block->getPosition())
 		return {};
 
 	UT_GrowBuf buffer;
@@ -70,21 +74,47 @@ Context readContext(FV_View &view)
 	if (offset < buffer.getLength() && isWordCharacter(*buffer.getPointer(offset)))
 		return {};
 
-	const auto minimum = offset - std::min(offset, contextLimit);
-	auto start = offset;
-	while (start > minimum && *buffer.getPointer(start - 1) != 0)
-		--start;
+	PT_DocPosition editableStart = 0;
+	if (!view.getEditableBounds(false, editableStart) || point < editableStart)
+		return {};
+
+	std::vector<std::string> paragraphs;
+	auto length = offset;
+	for (auto *current = block; current; )
+	{
+		const auto position = current->getPosition();
+		const auto start = editableStart > position ? editableStart - position : 0;
+		std::string text;
+		for (auto i = start; i < length; ++i)
+		{
+			const auto character = *buffer.getPointer(i);
+			if (g_unichar_validate(character))
+			{
+				gchar utf8[6];
+				const auto count = g_unichar_to_utf8(character ? character : ' ', utf8);
+				text.append(utf8, count);
+			}
+		}
+		paragraphs.push_back(std::move(text));
+		if (position <= editableStart)
+			break;
+		current = current->getPrevBlockInDocument();
+		if (!current || current->getPosition() >= position)
+			break;
+		buffer.truncate(0);
+		if (!current->getBlockBuf(&buffer))
+			break;
+		length = buffer.getLength();
+		if (current->getPosition() + length < editableStart)
+			break;
+	}
 
 	Context result;
-	for (auto i = start; i < offset; ++i)
+	for (auto it = paragraphs.rbegin(); it != paragraphs.rend(); ++it)
 	{
-		const auto character = *buffer.getPointer(i);
-		if (g_unichar_validate(character))
-		{
-			gchar utf8[6];
-			const auto length = g_unichar_to_utf8(character, utf8);
-			result.text.append(utf8, length);
-		}
+		if (it != paragraphs.rbegin())
+			result.text += '\n';
+		result.text += *it;
 	}
 
 	const auto *end = result.text.c_str() + result.text.size();
@@ -100,7 +130,7 @@ Context readContext(FV_View &view)
 	return result;
 }
 
-std::string makePayload(const Request &request)
+std::string makePayload(const Request &request, const char *text)
 {
 	auto *builder = json_builder_new();
 	json_builder_begin_object(builder);
@@ -130,7 +160,7 @@ std::string makePayload(const Request &request)
 	json_builder_set_member_name(builder, "role");
 	json_builder_add_string_value(builder, "user");
 	json_builder_set_member_name(builder, "content");
-	json_builder_add_string_value(builder, request.context.text.c_str());
+	json_builder_add_string_value(builder, text);
 	json_builder_end_object(builder);
 
 	json_builder_end_array(builder);
@@ -154,6 +184,33 @@ const char *getString(JsonNode *node)
 {
 	return node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING
 		? json_node_get_string(node) : nullptr;
+}
+
+bool isContextLimitError(long status, const std::string &response)
+{
+	if (status == 413)
+		return true;
+	if (status != 400 && status != 422)
+		return false;
+
+	auto *parser = json_parser_new();
+	bool tooLong = false;
+	if (json_parser_load_from_data(parser, response.data(), response.size(), nullptr))
+	{
+		auto *error = getMember(json_parser_get_root(parser), "error");
+		const auto *code = getString(getMember(error, "code"));
+		const auto *message = getString(getMember(error, "message"));
+		auto *lower = message ? g_ascii_strdown(message, -1) : nullptr;
+		tooLong = g_strcmp0(code, "context_length_exceeded") == 0 ||
+		          g_strcmp0(code, "prompt_too_long") == 0 ||
+		          (lower && (strstr(lower, "maximum context length") ||
+		                     strstr(lower, "exceeds the context") ||
+		                     strstr(lower, "context window") ||
+		                     strstr(lower, "prompt is too long")));
+		g_free(lower);
+	}
+	g_object_unref(parser);
+	return tooLong;
 }
 
 std::string readWord(const std::string &response)
@@ -219,7 +276,6 @@ void requestWord(GTask *task, gpointer, gpointer data, GCancellable *cancellable
 		return;
 	}
 
-	const auto payload = makePayload(request);
 	const auto authorization = "Authorization: Bearer " + request.key;
 	std::string response;
 	auto *headers = curl_slist_append(nullptr, authorization.c_str());
@@ -232,29 +288,59 @@ void requestWord(GTask *task, gpointer, gpointer data, GCancellable *cancellable
 		return;
 	}
 
-	curl_easy_setopt(curl.get(), CURLOPT_URL, "https://api.openai.com/v1/chat/completions");
+	curl_easy_setopt(curl.get(), CURLOPT_URL, request.endpoint.c_str());
 	curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, withContentType);
-	curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, payload.c_str());
 	curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, collectResponse);
 	curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
 	curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
-	curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 15L);
 	curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
 	curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, checkCancellation);
 	curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, cancellable);
 
-	const auto result = curl_easy_perform(curl.get());
+	const auto &text = request.context.text;
+	const auto minimum = std::min(text.size(), std::max<size_t>(1, request.context.prefix.size()));
+	const auto deadline = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+	size_t start = 0;
+	CURLcode result = CURLE_OPERATION_TIMEDOUT;
 	long status = 0;
-	curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+	do
+	{
+		const auto remaining = (deadline - g_get_monotonic_time()) / G_TIME_SPAN_MILLISECOND;
+		if (remaining <= 0 || g_cancellable_is_cancelled(cancellable))
+			break;
+		response.clear();
+		const auto payload = makePayload(request, text.c_str() + start);
+		curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, static_cast<long>(remaining));
+		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, payload.c_str());
+		result = curl_easy_perform(curl.get());
+		status = 0;
+		curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+		if (result != CURLE_OK || !isContextLimitError(status, response))
+			break;
+
+		// Keep the cursor-adjacent suffix and never split a UTF-8 character.
+		const auto removable = text.size() - start - minimum;
+		if (removable == 0)
+			break;
+		const auto limit = text.size() - minimum;
+		auto next = start + std::max<size_t>(1, removable / 4);
+		while (next < limit && (static_cast<unsigned char>(text[next]) & 0xc0) == 0x80)
+			++next;
+		if ((static_cast<unsigned char>(text[next]) & 0xc0) == 0x80)
+			break;
+		start = next;
+	} while (true);
 	if (result != CURLE_OK)
-		request.error = "The OpenAI connection failed or timed out.";
+		request.error = "The completion endpoint connection failed or timed out.";
 	else if (status == 401 || status == 403)
-		request.error = "OpenAI rejected the API credentials or model access.";
+		request.error = "The completion endpoint rejected the API credentials or model access.";
 	else if (status == 429)
-		request.error = "OpenAI returned a rate limit or quota error.";
+		request.error = "The completion endpoint returned a rate limit or quota error.";
+	else if (isContextLimitError(status, response))
+		request.error = "The endpoint could not fit the completion in the model context window.";
 	else if (status != 200)
-		request.error = "OpenAI returned HTTP " + std::to_string(status) + ".";
+		request.error = "The completion endpoint returned HTTP " + std::to_string(status) + ".";
 	else
 	{
 		request.word = readWord(response);
@@ -262,12 +348,11 @@ void requestWord(GTask *task, gpointer, gpointer data, GCancellable *cancellable
 		if (request.word.size() > prefix.size() && request.word.compare(0, prefix.size(), prefix) == 0)
 		{
 			request.insertion = request.word.substr(prefix.size());
-			const auto &text = request.context.text;
 			if (prefix.empty() && !g_unichar_isspace(g_utf8_get_char(g_utf8_prev_char(text.c_str() + text.size()))))
 				request.insertion.insert(0, " ");
 		}
 		else
-			request.error = "OpenAI did not return a usable word completion.";
+			request.error = "The completion endpoint did not return a usable word.";
 	}
 	g_task_return_boolean(task, request.error.empty());
 }
@@ -300,11 +385,17 @@ bool ap_UnixCompleteWord(FV_View *view)
 	const auto context = readContext(*view);
 	const auto *key = g_getenv("OPENAI_API_KEY");
 	const auto *model = g_getenv("ABIWORD_OPENAI_MODEL");
+	const auto *endpointSetting = g_getenv("ABIWORD_OPENAI_ENDPOINT");
+	const std::string endpoint = endpointSetting && *endpointSetting ? endpointSetting : defaultEndpoint;
 	const char *message = nullptr;
 	if (context.text.empty())
 		message = "Place the cursor after some text, at the end of a word or after a space.";
 	else if (!key || !*key || std::string(key).find_first_of(" \t\r\n") != std::string::npos)
 		message = "Set OPENAI_API_KEY before launching AbiWord to use AI word completion.";
+	else if ((!g_str_has_prefix(endpoint.c_str(), "https://") &&
+	          !g_str_has_prefix(endpoint.c_str(), "http://")) ||
+	         endpoint.find_first_of(" \t\r\n") != std::string::npos)
+		message = "Set ABIWORD_OPENAI_ENDPOINT to a complete HTTP or HTTPS Chat Completions URL.";
 	else
 	{
 		static const auto curlStatus = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -323,7 +414,7 @@ bool ap_UnixCompleteWord(FV_View *view)
 		static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
 		GTK_MESSAGE_INFO, GTK_BUTTONS_NONE, "%s", "AI Word Completion");
 	g_object_ref_sink(dialog);
-	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", "Requesting a word from OpenAI…");
+	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", "Requesting a word from the configured endpoint…");
 	gtk_dialog_add_button(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL);
 	gtk_dialog_add_button(GTK_DIALOG(dialog), "_Insert", GTK_RESPONSE_ACCEPT);
 	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
@@ -333,6 +424,7 @@ bool ap_UnixCompleteWord(FV_View *view)
 	request->context = context;
 	request->key = key;
 	request->model = model && *model ? model : "gpt-4.1-mini";
+	request->endpoint = endpoint;
 	request->dialog = dialog;
 
 	auto *cancellable = g_cancellable_new();
