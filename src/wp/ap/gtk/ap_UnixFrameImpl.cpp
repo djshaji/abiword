@@ -24,6 +24,9 @@
 
 #include "ut_std_string.h"
 #include "ap_UnixFrameImpl.h"
+#ifdef ENABLE_AI_COMPLETION
+#include "ap_UnixAICompletion.h"
+#endif
 #include "ap_UnixApp.h"
 #include "ev_UnixToolbar.h"
 #include "ap_FrameData.h"
@@ -218,6 +221,9 @@ GtkWidget * AP_UnixFrameImpl::_createDocumentWindow()
 	g_signal_connect(G_OBJECT(m_dArea), "draw",
 					   G_CALLBACK(XAP_UnixFrameImpl::_fe::draw), nullptr);
 
+#ifdef ENABLE_AI_COMPLETION
+	ap_UnixEnableIdleCompletion(m_dArea, getIMContext(), getFrame());
+#endif
 	g_signal_connect(G_OBJECT(m_dArea), "key_press_event",
 					   G_CALLBACK(XAP_UnixFrameImpl::_fe::key_press_event), nullptr);
 

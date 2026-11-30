@@ -369,26 +369,16 @@ void showResult(GObject *, GAsyncResult *result, gpointer)
 		success ? request.word.c_str() : request.error.c_str());
 	gtk_dialog_set_response_sensitive(GTK_DIALOG(request.dialog), GTK_RESPONSE_ACCEPT, success);
 }
-}
 
-bool ap_UnixCompleteWord(FV_View *view)
+const char *prepareRequest(FV_View &view, Request &request)
 {
-	auto *frame = static_cast<XAP_Frame *>(view->getParentData());
-	if (!frame || frame->getCurrentView() != view)
-		return false;
-
-	auto *frameImpl = static_cast<XAP_UnixFrameImpl *>(frame->getFrameImpl());
-	auto *window = frameImpl->getTopLevelWindow();
-	if (!window)
-		return false;
-
-	const auto context = readContext(*view);
+	request.context = readContext(view);
 	const auto *key = g_getenv("OPENAI_API_KEY");
 	const auto *model = g_getenv("ABIWORD_OPENAI_MODEL");
 	const auto *endpointSetting = g_getenv("ABIWORD_OPENAI_ENDPOINT");
 	const std::string endpoint = endpointSetting && *endpointSetting ? endpointSetting : defaultEndpoint;
 	const char *message = nullptr;
-	if (context.text.empty())
+	if (request.context.text.empty())
 		message = "Place the cursor after some text, at the end of a word or after a space.";
 	else if (!key || !*key || std::string(key).find_first_of(" \t\r\n") != std::string::npos)
 		message = "Set OPENAI_API_KEY before launching AbiWord to use AI word completion.";
@@ -402,6 +392,190 @@ bool ap_UnixCompleteWord(FV_View *view)
 		if (curlStatus != CURLE_OK)
 			message = "Could not initialize the OpenAI connection.";
 	}
+	if (!message)
+	{
+		request.key = key;
+		request.model = model && *model ? model : "gpt-4.1-mini";
+		request.endpoint = endpoint;
+	}
+	return message;
+}
+
+constexpr char idleStateKey[] = "abiword-ai-idle-completion";
+
+struct IdleCompletion
+{
+	IdleCompletion(GtkWidget *editorWidget, XAP_Frame *editorFrame, guint delayMs)
+		: editor(editorWidget), frame(editorFrame), delay(delayMs)
+	{
+	}
+
+	GtkWidget *editor;
+	XAP_Frame *frame;
+	guint delay;
+	guint timer = 0;
+	GCancellable *request = nullptr;
+	GtkWidget *preview = nullptr;
+	FV_View *view = nullptr;
+	PD_Document *document = nullptr;
+	PT_DocPosition point = 0;
+	std::string context;
+	std::string insertion;
+	bool composing = false;
+	bool destroyed = false;
+
+	void cancel()
+	{
+		if (timer)
+		{
+			g_source_remove(timer);
+			timer = 0;
+		}
+		if (request)
+		{
+			g_cancellable_cancel(request);
+			g_clear_object(&request);
+		}
+		if (preview)
+			gtk_widget_destroy(preview);
+		context.clear();
+		insertion.clear();
+	}
+
+	FV_View *currentView() const
+	{
+		auto *app = XAP_App::getApp();
+		if (destroyed || !app || app->safefindFrame(frame) < 0 ||
+		    !gtk_widget_has_focus(editor) || app->getLastFocussedFrame() != frame)
+			return nullptr;
+		return static_cast<FV_View *>(frame->getCurrentView());
+	}
+
+	bool matches(const std::string &text) const
+	{
+		auto *current = currentView();
+		return current && current == view && current->getDocument() == document &&
+		       current->getPoint() == point && readContext(*current).text == text;
+	}
+};
+
+IdleCompletion &idleState(GtkWidget *editor)
+{
+	return *static_cast<IdleCompletion *>(g_object_get_data(G_OBJECT(editor), idleStateKey));
+}
+
+void insertIdleWord(GtkButton *, gpointer data)
+{
+	auto &idle = *static_cast<IdleCompletion *>(data);
+	auto *view = idle.matches(idle.context) ? idle.view : nullptr;
+	auto insertion = std::move(idle.insertion);
+	idle.cancel();
+	if (view)
+		view->cmdCharInsert(insertion, true);
+}
+
+void showIdleResult(GObject *source, GAsyncResult *result, gpointer)
+{
+	auto &idle = idleState(GTK_WIDGET(source));
+	auto *task = G_TASK(result);
+	if (idle.request != g_task_get_cancellable(task))
+		return;
+	g_clear_object(&idle.request);
+
+	auto &request = *static_cast<Request *>(g_task_get_task_data(task));
+	if (!g_task_propagate_boolean(task, nullptr) || !idle.matches(request.context.text))
+		return;
+
+	idle.context = std::move(request.context.text);
+	idle.insertion = std::move(request.insertion);
+	auto *preview = gtk_popover_new(idle.editor);
+	idle.preview = preview;
+	gtk_popover_set_modal(GTK_POPOVER(preview), FALSE);
+	gtk_popover_set_position(GTK_POPOVER(preview), GTK_POS_BOTTOM);
+	UT_sint32 x = 0;
+	UT_sint32 y = 0;
+	idle.view->getInsertionPointContext(&x, &y);
+	GdkRectangle caret = {x, y, 1, 1};
+	gtk_popover_set_pointing_to(GTK_POPOVER(preview), &caret);
+
+	const auto label = "Insert " + request.word;
+	auto *button = gtk_button_new_with_label(label.c_str());
+	gtk_widget_set_can_focus(button, FALSE);
+	gtk_widget_set_focus_on_click(button, FALSE);
+	gtk_container_add(GTK_CONTAINER(preview), button);
+	g_signal_connect(button, "clicked", G_CALLBACK(insertIdleWord), &idle);
+	g_signal_connect(preview, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer data) {
+		static_cast<IdleCompletion *>(data)->preview = nullptr;
+	}), &idle);
+	gtk_widget_show_all(preview);
+}
+
+gboolean startIdleRequest(gpointer data)
+{
+	auto &idle = idleState(GTK_WIDGET(data));
+	idle.timer = 0;
+	auto *view = idle.currentView();
+	if (!view || view != idle.view || idle.composing)
+		return G_SOURCE_REMOVE;
+
+	auto request = std::make_unique<Request>();
+	if (prepareRequest(*view, *request))
+		return G_SOURCE_REMOVE;
+
+	idle.point = view->getPoint();
+	idle.document = view->getDocument();
+	idle.request = g_cancellable_new();
+	auto *task = g_task_new(G_OBJECT(idle.editor), idle.request, showIdleResult, nullptr);
+	g_task_set_task_data(task, request.release(), [](gpointer value) { delete static_cast<Request *>(value); });
+	g_task_run_in_thread(task, requestWord);
+	g_object_unref(task);
+	return G_SOURCE_REMOVE;
+}
+
+void scheduleIdle(IdleCompletion &idle)
+{
+	idle.cancel();
+	idle.view = idle.currentView();
+	if (idle.view)
+		idle.timer = g_timeout_add(idle.delay, startIdleRequest, idle.editor);
+}
+
+gboolean onEditorKey(GtkWidget *, GdkEventKey *event, gpointer data)
+{
+	auto &idle = *static_cast<IdleCompletion *>(data);
+	const auto character = gdk_keyval_to_unicode(event->keyval);
+	const bool typing = !(event->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK)) &&
+		(g_unichar_isprint(character) || event->keyval == GDK_KEY_BackSpace ||
+		 event->keyval == GDK_KEY_Delete || event->keyval == GDK_KEY_Return ||
+		 event->keyval == GDK_KEY_KP_Enter);
+	if (typing && !idle.composing)
+		scheduleIdle(idle);
+	else
+		idle.cancel();
+	return FALSE;
+}
+
+gboolean cancelOnEditorEvent(GtkWidget *, GdkEvent *, gpointer data)
+{
+	static_cast<IdleCompletion *>(data)->cancel();
+	return FALSE;
+}
+
+}
+
+bool ap_UnixCompleteWord(FV_View *view)
+{
+	auto *frame = static_cast<XAP_Frame *>(view->getParentData());
+	if (!frame || frame->getCurrentView() != view)
+		return false;
+
+	auto *frameImpl = static_cast<XAP_UnixFrameImpl *>(frame->getFrameImpl());
+	auto *window = frameImpl->getTopLevelWindow();
+	if (!window)
+		return false;
+
+	Request prepared;
+	const auto *message = prepareRequest(*view, prepared);
 	if (message)
 	{
 		frame->showMessageBox(message, XAP_Dialog_MessageBox::b_O, XAP_Dialog_MessageBox::a_OK);
@@ -420,11 +594,7 @@ bool ap_UnixCompleteWord(FV_View *view)
 	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
 	gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT, FALSE);
 
-	auto *request = new Request;
-	request->context = context;
-	request->key = key;
-	request->model = model && *model ? model : "gpt-4.1-mini";
-	request->endpoint = endpoint;
+	auto *request = new Request(std::move(prepared));
 	request->dialog = dialog;
 
 	auto *cancellable = g_cancellable_new();
@@ -443,11 +613,47 @@ bool ap_UnixCompleteWord(FV_View *view)
 	auto *app = XAP_App::getApp();
 	if (answer == GTK_RESPONSE_ACCEPT && app && app->safefindFrame(frame) >= 0 &&
 	    frame->getCurrentView() == view && view->getDocument() == document &&
-	    view->getPoint() == point && readContext(*view).text == context.text)
+	    view->getPoint() == point && readContext(*view).text == request->context.text)
 		inserted = view->cmdCharInsert(request->insertion, true);
 
 	g_object_unref(task);
 	g_object_unref(cancellable);
 	return answer != GTK_RESPONSE_ACCEPT || inserted;
 }
+
+void ap_UnixEnableIdleCompletion(GtkWidget *editor, GtkIMContext *input, XAP_Frame *frame)
+{
+	const auto *setting = g_getenv("ABIWORD_OPENAI_IDLE_SECONDS");
+	if (!setting || !g_ascii_isdigit(*setting))
+		return;
+	char *end = nullptr;
+	const auto seconds = g_ascii_strtoull(setting, &end, 10);
+	if (*end || seconds == 0 || seconds > G_MAXUINT / 1000)
+		return;
+
+	auto *idle = new IdleCompletion(editor, frame, static_cast<guint>(seconds * 1000));
+	g_object_set_data_full(G_OBJECT(editor), idleStateKey, idle,
+		[](gpointer data) { delete static_cast<IdleCompletion *>(data); });
+	g_signal_connect(editor, "key-press-event", G_CALLBACK(onEditorKey), idle);
+	g_signal_connect(editor, "button-press-event", G_CALLBACK(cancelOnEditorEvent), idle);
+	g_signal_connect(editor, "focus-out-event", G_CALLBACK(cancelOnEditorEvent), idle);
+	g_signal_connect(editor, "destroy", G_CALLBACK(+[](GtkWidget *widget, gpointer) {
+		auto &state = idleState(widget);
+		state.destroyed = true;
+		state.cancel();
+	}), nullptr);
+	g_signal_connect_object(input, "commit", G_CALLBACK(+[](GtkIMContext *, const gchar *text, GtkWidget *widget) {
+		if (*text)
+			scheduleIdle(idleState(widget));
+	}), editor, G_CONNECT_AFTER);
+	g_signal_connect_object(input, "preedit-start", G_CALLBACK(+[](GtkIMContext *, GtkWidget *widget) {
+		auto &state = idleState(widget);
+		state.composing = true;
+		state.cancel();
+	}), editor, G_CONNECT_AFTER);
+	g_signal_connect_object(input, "preedit-end", G_CALLBACK(+[](GtkIMContext *, GtkWidget *widget) {
+		idleState(widget).composing = false;
+	}), editor, G_CONNECT_AFTER);
+}
+
 #endif
